@@ -17,7 +17,7 @@ func TestHookEnvironmentPrependsActiveRuntimesOnPOSIX(t *testing.T) {
 	got := hookEnvironment(base, activeRuntimes{nodeBin: "/aem/current/node/bin", javaHome: "/aem/current/java"}, "/aem/android/sdk", false)
 	want := []string{
 		"HOME=/home/u",
-		"PATH=/aem/current/node/bin:/aem/current/java/bin:/usr/bin:/bin",
+		"PATH=/aem/current/node/bin:" + filepath.Join("/aem/current/java", "bin") + ":/usr/bin:/bin",
 		"JAVA_HOME=/aem/current/java",
 		"ANDROID_HOME=/aem/android/sdk",
 		"ANDROID_SDK_ROOT=/aem/android/sdk",
@@ -112,7 +112,7 @@ func TestSetupRunsPostSetupHooksWithActivatedRuntimes(t *testing.T) {
 
 	installDir := filepath.Join(home, "sys_installed")
 	writeExecutable(t, filepath.Join(installDir, "node", "v20.19.4", "bin", "node"), "#!/bin/sh\necho node-20.19.4\n")
-	writeExecutable(t, filepath.Join(installDir, "java", "v17.0.12", "bin", "java"), "#!/bin/sh\necho java-17.0.12\n")
+	writeExecutable(t, fakeJavaExecutable(filepath.Join(installDir, "java", "v17.0.12")), "#!/bin/sh\necho java-17.0.12\n")
 
 	project := t.TempDir()
 	contents := `{
@@ -142,10 +142,24 @@ func TestSetupRunsPostSetupHooksWithActivatedRuntimes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "node-20.19.4\njava-17.0.12\n" + filepath.Join(home, "links", "java") + "\n"
+	want := "node-20.19.4\njava-17.0.12\n" + fakeJavaHome(filepath.Join(home, "links", "java")) + "\n"
 	if string(post) != want {
 		t.Fatalf("postSetup output = %q, want %q", post, want)
 	}
+}
+
+// fakeJavaHome returns the JAVA_HOME of a JDK installed at dir. macOS JDKs
+// use the bundle layout, which the Java service requires on darwin.
+func fakeJavaHome(dir string) string {
+	if runtime.GOOS == "darwin" {
+		return filepath.Join(dir, "Contents", "Home")
+	}
+	return dir
+}
+
+// fakeJavaExecutable returns where a fake JDK at dir keeps bin/java.
+func fakeJavaExecutable(dir string) string {
+	return filepath.Join(fakeJavaHome(dir), "bin", "java")
 }
 
 func writeExecutable(t *testing.T, path, contents string) {

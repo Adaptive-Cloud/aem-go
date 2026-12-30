@@ -28,7 +28,7 @@ func setupRuntimesEnv(t *testing.T) (home, installDir string, cfg *config.Projec
 	}
 	installDir = filepath.Join(home, "sys_installed")
 	writeExecutable(t, filepath.Join(installDir, "node", "v20.19.4", "bin", "node"), "#!/bin/sh\n")
-	writeExecutable(t, filepath.Join(installDir, "java", "v17.0.12", "bin", "java"), "#!/bin/sh\n")
+	writeExecutable(t, fakeJavaExecutable(filepath.Join(installDir, "java", "v17.0.12")), "#!/bin/sh\n")
 	cfg = &config.ProjectConfig{}
 	cfg.Runtime.Node = "20"
 	cfg.Runtime.Java = "17"

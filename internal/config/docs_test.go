@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -17,6 +18,8 @@ func TestDocumentedConfigurationsLoad(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// Windows checkouts may convert the docs to CRLF line endings.
+		data = bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))
 		blocks := jsonBlockPattern.FindAllSubmatch(data, -1)
 		if len(blocks) == 0 {
 			t.Fatalf("%s has no JSON examples", doc)

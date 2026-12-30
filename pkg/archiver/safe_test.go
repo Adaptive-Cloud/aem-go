@@ -201,7 +201,7 @@ func TestTarGzExtractsNodeLayoutWithRelativeSymlinks(t *testing.T) {
 	if err != nil || string(data) != "npm" {
 		t.Fatalf("bin/npm = %q, %v", data, err)
 	}
-	if target, err := os.Readlink(filepath.Join(dest, "node-v20", "bin", "npm")); err != nil || target != "../lib/node_modules/npm/bin/npm-cli.js" {
+	if target, err := os.Readlink(filepath.Join(dest, "node-v20", "bin", "npm")); err != nil || filepath.ToSlash(target) != "../lib/node_modules/npm/bin/npm-cli.js" {
 		t.Fatalf("bin/npm link = %q, %v", target, err)
 	}
 	if _, err := os.Stat(filepath.Join(dest, "node-v20", "Contents", "Home", "bin", "node")); err != nil {

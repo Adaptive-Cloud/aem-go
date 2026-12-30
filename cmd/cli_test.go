@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -87,6 +88,24 @@ func setupAEMHome(t *testing.T) (home string) {
 	t.Setenv("AEM_NODE_SYMLINK", "")
 	t.Setenv("AEM_JAVA_SYMLINK", "")
 	return home
+}
+
+// fakeJDK creates a minimal JDK at dir. On macOS the Java service requires
+// the Contents/Home bundle layout.
+func fakeJDK(t *testing.T, dir string) {
+	t.Helper()
+	home := dir
+	if runtime.GOOS == "darwin" {
+		home = filepath.Join(dir, "Contents", "Home")
+	}
+	java := filepath.Join(home, "bin", "java")
+	if runtime.GOOS == "windows" {
+		java += ".exe"
+	}
+	mkdirs(t, filepath.Dir(java))
+	if err := os.WriteFile(java, nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func mkdirs(t *testing.T, paths ...string) {
@@ -206,9 +225,9 @@ func TestUseResolvesPrefixAndCurrentHonorsSymlinkOverrides(t *testing.T) {
 		filepath.Join(home, "sys_installed", "node", "v20.19.4"),
 		filepath.Join(home, "sys_installed", "node", "v20.9.0"),
 		filepath.Join(home, "sys_installed", "node", "v22.11.0"),
-		filepath.Join(home, "sys_installed", "java", "v17.0.12"),
-		filepath.Join(home, "sys_installed", "java", "v21.0.5"),
 	)
+	fakeJDK(t, filepath.Join(home, "sys_installed", "java", "v17.0.12"))
+	fakeJDK(t, filepath.Join(home, "sys_installed", "java", "v21.0.5"))
 	t.Setenv("AEM_NODE_SYMLINK", filepath.Join(links, "node"))
 	t.Setenv("AEM_JAVA_SYMLINK", filepath.Join(links, "java"))
 
