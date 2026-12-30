@@ -4,13 +4,16 @@ import (
 	"aem/internal/config"
 	"aem/internal/platform"
 	"aem/pkg/archiver"
+	"aem/pkg/checksum"
 	"aem/pkg/downloader"
 	"aem/pkg/errors"
 	"aem/pkg/filesystem"
+	"aem/pkg/lock"
 	"aem/pkg/logger"
 	"aem/pkg/progress"
 	"encoding/xml"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,9 +21,14 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const androidRepositoryURL = "https://dl.google.com/android/repository/repository2-1.xml"
+
+// maxRepositoryXMLBytes bounds the repository manifest download. The real
+// manifest is a few megabytes; the cap only guards against a runaway response.
+const maxRepositoryXMLBytes = 64 << 20
 
 type Service struct {
 	logger     *logger.Logger
@@ -29,6 +37,12 @@ type Service struct {
 	zipper     *archiver.ZipExtractor
 	installDir string
 	runCommand func(sdkRoot, javaHome string, args ...string) ([]byte, error)
+	// repositoryURL is the Android repository manifest. Archive URLs in it are
+	// resolved relative to this URL. Tests point it at a local server.
+	repositoryURL string
+	// hostOS overrides the repository host-os value; empty means the current
+	// platform. Tests use it to exercise other hosts.
+	hostOS string
 }
 
 type repositoryXML struct {
@@ -54,8 +68,25 @@ type remoteArchive struct {
 		Value string `xml:",chardata"`
 	} `xml:"host-os"`
 	Complete struct {
-		URL string `xml:"url"`
+		URL      string          `xml:"url"`
+		Checksum archiveChecksum `xml:"checksum"`
 	} `xml:"complete"`
+}
+
+// archiveChecksum is the <checksum> element of an archive. repository2-1.xml
+// publishes a bare SHA-1 digest; newer manifests add type="sha1" or
+// type="sha-256".
+type archiveChecksum struct {
+	Type  string `xml:"type,attr"`
+	Value string `xml:",chardata"`
+}
+
+// commandLineToolsArchive is a resolved command-line tools download together
+// with the digest Google publishes for it.
+type commandLineToolsArchive struct {
+	url       string
+	algorithm checksum.Algorithm
+	checksum  string
 }
 
 type revision struct {
@@ -83,6 +114,8 @@ func NewService(logger *logger.Logger, installDir string) *Service {
 		fs:         filesystem.New(logger),
 		zipper:     archiver.NewZipExtractor(logger),
 		installDir: installDir,
+
+		repositoryURL: androidRepositoryURL,
 	}
 	s.runCommand = s.runSDKManagerCommand
 	return s
@@ -98,13 +131,25 @@ func (s *Service) Install(packageID, javaHome string) error {
 	}
 
 	sdkRoot := s.SDKRoot()
+	if s.alreadyInstalled(sdkRoot, packageID) {
+		s.logger.Debug("Android SDK package %s is already installed", packageID)
+		return nil
+	}
 	if err := s.fs.EnsureDir(sdkRoot); err != nil {
 		return err
 	}
+	sdkLock, err := s.lockSDK(sdkRoot)
+	if err != nil {
+		return err
+	}
+	defer sdkLock.Release()
+
 	if err := s.ensureCommandLineTools(sdkRoot); err != nil {
 		return err
 	}
 
+	// Checked again under the lock: another process may have installed the
+	// package while we waited.
 	installed, err := s.packageInstalled(sdkRoot, packageID)
 	if err != nil {
 		return err
@@ -140,6 +185,23 @@ func (s *Service) Uninstall(packageID, javaHome string) error {
 	}
 
 	sdkRoot := s.SDKRoot()
+	if !s.fs.Exists(sdkRoot) {
+		// Nothing is installed, and locking would create the SDK directory.
+		s.logger.Debug("Android SDK package %s is not installed", packageID)
+		return nil
+	}
+	if installed, err := s.packageInstalled(sdkRoot, packageID); err == nil && !installed {
+		// Nothing to remove, so no lock (which would need a writable SDK
+		// root); see alreadyInstalled.
+		s.logger.Debug("Android SDK package %s is not installed", packageID)
+		return nil
+	}
+	sdkLock, err := s.lockSDK(sdkRoot)
+	if err != nil {
+		return err
+	}
+	defer sdkLock.Release()
+
 	installed, err := s.packageInstalled(sdkRoot, packageID)
 	if err != nil {
 		return err
@@ -172,14 +234,26 @@ func (s *Service) Setup(cfg config.AndroidConfig, javaHome string) error {
 	}
 
 	sdkRoot := s.SDKRoot()
+	if s.fs.Exists(s.sdkManagerPath(sdkRoot)) && len(s.missingPackages(sdkRoot, requestedPackages)) == 0 {
+		// Nothing to write, so no lock: see alreadyInstalled.
+		s.logger.Debug("Requested Android SDK packages are already installed")
+		return nil
+	}
 	if err := s.fs.EnsureDir(sdkRoot); err != nil {
 		return err
 	}
+	sdkLock, err := s.lockSDK(sdkRoot)
+	if err != nil {
+		return err
+	}
+	defer sdkLock.Release()
 
 	if err := s.ensureCommandLineTools(sdkRoot); err != nil {
 		return err
 	}
 
+	// Checked again under the lock: another process may have installed some
+	// of the packages while we waited.
 	missingPackages := s.missingPackages(sdkRoot, requestedPackages)
 	if len(missingPackages) == 0 {
 		s.logger.Debug("Requested Android SDK packages are already installed")
@@ -359,6 +433,27 @@ func (s *Service) SDKRoot() string {
 	return filepath.Join(s.installDir, "android", "sdk")
 }
 
+// lockSDK takes the lock that serialises every sdkmanager run and
+// command-line tools install against sdkRoot. Concurrent sdkmanager runs on
+// one SDK can corrupt it. The lock lives in the SDK itself so every aem using
+// this SDK sees it, whatever its AEM_HOME.
+//
+// Lock order: the SDK lock is always taken first, by the public entry points
+// (Install, Uninstall, Setup), and ensureCommandLineTools then takes the
+// cmdline-tools lock inside it. Nothing takes the SDK lock while holding the
+// cmdline-tools lock, so the two never deadlock. Locks are not re-entrant
+// (see pkg/lock), so no code path below an entry point may call lockSDK again.
+func (s *Service) lockSDK(sdkRoot string) (*lock.Lock, error) {
+	path := filepath.Join(sdkRoot, sdkLockName)
+	return lock.Acquire(path, func() {
+		s.logger.Info("Waiting for another aem process to finish with the Android SDK (lock: %s)", path)
+	})
+}
+
+// ensureCommandLineTools installs cmdline-tools/latest when sdkmanager is
+// missing. Callers hold the SDK lock (see lockSDK); this takes the inner
+// cmdline-tools lock, which also excludes older aem releases that only knew
+// that lock.
 func (s *Service) ensureCommandLineTools(sdkRoot string) error {
 	binPath := s.sdkManagerPath(sdkRoot)
 	if s.fs.Exists(binPath) {
@@ -366,7 +461,33 @@ func (s *Service) ensureCommandLineTools(sdkRoot string) error {
 		return nil
 	}
 
-	archiveURL, err := s.resolveCommandLineToolsURL()
+	// Serialize installs into this SDK: replaceDir moves the existing tree
+	// aside before renaming the new one in, which two concurrent runs would
+	// interleave. The lock lives next to the target so every aem using this
+	// SDK sees it, whatever its AEM_HOME.
+	toolsDir := filepath.Join(sdkRoot, "cmdline-tools")
+	if err := s.fs.EnsureDir(toolsDir); err != nil {
+		return err
+	}
+	toolsLock, err := lock.Acquire(filepath.Join(toolsDir, cmdlineToolsLockName), func() {
+		s.logger.Info("Waiting for another aem process to finish installing Android command-line tools")
+	})
+	if err != nil {
+		return err
+	}
+	defer toolsLock.Release()
+
+	// Another process may have finished the install while we waited.
+	if s.fs.Exists(binPath) {
+		s.logger.Debug("Android command-line tools were installed by another process")
+		return nil
+	}
+
+	// With the lock held no other aem is using a staging directory in this
+	// SDK, so any left over was abandoned by a killed run.
+	removeStaleStaging(s.logger, toolsDir, cmdlineToolsStagingPrefix, 0, time.Now())
+
+	archive, err := s.resolveCommandLineTools()
 	if err != nil {
 		return err
 	}
@@ -375,22 +496,41 @@ func (s *Service) ensureCommandLineTools(sdkRoot string) error {
 	if err != nil {
 		return err
 	}
+	// $AEM_HOME/tmp may be shared by installs into other SDKs, which this
+	// lock does not cover, so only old downloads are swept.
+	removeStaleStaging(s.logger, tmpDir, cmdlineToolsDownloadPrefix, staleStagingAge, time.Now())
 
-	zipPath := filepath.Join(tmpDir, filepath.Base(archiveURL))
-	extractDir := filepath.Join(tmpDir, "android_cmdline_tools_extract")
+	// A unique directory per run keeps concurrent aem invocations from
+	// deleting each other's download.
+	downloadDir, err := os.MkdirTemp(tmpDir, cmdlineToolsDownloadPrefix+"*")
+	if err != nil {
+		return errors.NewFileSystemError("failed to create temporary download directory", err)
+	}
+	defer func() { _ = os.RemoveAll(downloadDir) }()
 
-	defer func() {
-		_ = s.fs.RemoveAll(zipPath)
-		_ = s.fs.RemoveAll(extractDir)
-	}()
+	zipPath := filepath.Join(downloadDir, "commandlinetools.zip")
+	if err := s.downloader.Download(archive.url, zipPath); err != nil {
+		return err
+	}
+	if err := checksum.VerifyFile(zipPath, archive.algorithm, archive.checksum); err != nil {
+		return errors.NewDownloadError("Android command-line tools archive failed verification", err)
+	}
 
-	_ = s.fs.RemoveAll(zipPath)
-	_ = s.fs.RemoveAll(extractDir)
-
-	if err := s.downloader.Download(archiveURL, zipPath); err != nil {
+	targetDir := filepath.Join(sdkRoot, "cmdline-tools", "latest")
+	if err := s.fs.EnsureDir(filepath.Dir(targetDir)); err != nil {
 		return err
 	}
 
+	// Extract next to the final location so the last step is a rename on the
+	// same filesystem, even when ANDROID_HOME is on another volume than
+	// AEM_HOME.
+	stagingDir, err := os.MkdirTemp(filepath.Dir(targetDir), cmdlineToolsStagingPrefix+"*")
+	if err != nil {
+		return errors.NewFileSystemError("failed to create Android command-line tools staging directory", err)
+	}
+	defer func() { _ = os.RemoveAll(stagingDir) }()
+
+	extractDir := filepath.Join(stagingDir, "extract")
 	if err := s.zipper.Extract(zipPath, extractDir); err != nil {
 		return err
 	}
@@ -399,35 +539,111 @@ func (s *Service) ensureCommandLineTools(sdkRoot string) error {
 	if err != nil {
 		return err
 	}
-
-	targetDir := filepath.Join(sdkRoot, "cmdline-tools", "latest")
-	if err := s.fs.EnsureDir(filepath.Dir(targetDir)); err != nil {
-		return err
+	if err := ensureExecutable(filepath.Join(sourceDir, "bin")); err != nil {
+		return errors.NewFileSystemError("failed to mark Android command-line tools as executable", err)
 	}
 
-	_ = s.fs.RemoveAll(targetDir)
-	if err := s.fs.Move(sourceDir, targetDir); err != nil {
-		return err
-	}
-
-	return ensureExecutable(filepath.Join(targetDir, "bin"))
+	return replaceDir(sourceDir, targetDir, filepath.Join(stagingDir, "previous"))
 }
 
-func (s *Service) resolveCommandLineToolsURL() (string, error) {
-	body, err := s.downloader.GetHTML(androidRepositoryURL)
+const (
+	// sdkLockName is the lock file in the SDK root that serialises
+	// sdkmanager runs against that SDK.
+	sdkLockName = ".aem-sdk.lock"
+	// cmdlineToolsLockName is the lock file below $SDK/cmdline-tools that
+	// serializes command-line tools installs.
+	cmdlineToolsLockName = ".aem-install.lock"
+	// cmdlineToolsStagingPrefix names extraction directories below
+	// $SDK/cmdline-tools.
+	cmdlineToolsStagingPrefix = ".aem-staging-"
+	// cmdlineToolsDownloadPrefix names download directories below
+	// $AEM_HOME/tmp.
+	cmdlineToolsDownloadPrefix = "android-cmdline-tools-"
+	// staleStagingAge is how old an unlocked staging entry must be before a
+	// later install removes it as abandoned.
+	staleStagingAge = 24 * time.Hour
+)
+
+// removeStaleStaging deletes entries of dir whose name starts with prefix and
+// that were last modified before now-maxAge (maxAge 0 removes them all).
+// Errors are logged and ignored: cleanup must never make an install fail.
+func removeStaleStaging(log *logger.Logger, dir, prefix string, maxAge time.Duration, now time.Time) {
+	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return "", errors.NewAPIError("failed to fetch Android repository metadata", err)
+		return
 	}
-	defer body.Close()
+	cutoff := now.Add(-maxAge)
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), prefix) {
+			continue
+		}
+		if maxAge > 0 {
+			info, err := entry.Info()
+			if err != nil || !info.ModTime().Before(cutoff) {
+				continue
+			}
+		}
+		path := filepath.Join(dir, entry.Name())
+		if err := os.RemoveAll(path); err != nil {
+			log.Debug("Failed to remove stale staging directory %s: %v", path, err)
+			continue
+		}
+		log.Debug("Removed stale staging directory %s", path)
+	}
+}
+
+// replaceDir moves sourceDir to targetDir. An existing targetDir is first
+// moved to backupDir and restored if the final move fails, so a failed update
+// never leaves targetDir missing. The caller removes backupDir.
+func replaceDir(sourceDir, targetDir, backupDir string) error {
+	hadPrevious := false
+	if _, err := os.Lstat(targetDir); err == nil {
+		if err := os.Rename(targetDir, backupDir); err != nil {
+			return errors.NewFileSystemError("failed to move existing Android command-line tools aside", err)
+		}
+		hadPrevious = true
+	} else if !os.IsNotExist(err) {
+		return errors.NewFileSystemError("failed to inspect existing Android command-line tools", err)
+	}
+
+	if err := os.Rename(sourceDir, targetDir); err != nil {
+		if hadPrevious {
+			if restoreErr := os.Rename(backupDir, targetDir); restoreErr != nil {
+				return errors.NewFileSystemError(
+					fmt.Sprintf("failed to install Android command-line tools and to restore the previous copy from %s (%v)", backupDir, restoreErr), err)
+			}
+		}
+		return errors.NewFileSystemError("failed to install Android command-line tools", err)
+	}
+	return nil
+}
+
+func (s *Service) resolveCommandLineTools() (commandLineToolsArchive, error) {
+	repositoryURL := s.repositoryURL
+	if repositoryURL == "" {
+		repositoryURL = androidRepositoryURL
+	}
+	base, err := url.Parse(repositoryURL)
+	if err != nil {
+		return commandLineToolsArchive{}, errors.NewAPIError("invalid Android repository URL", err)
+	}
+
+	data, err := s.downloader.GetBytes(repositoryURL, maxRepositoryXMLBytes)
+	if err != nil {
+		return commandLineToolsArchive{}, errors.NewAPIError("failed to fetch Android repository metadata", err)
+	}
 
 	var repository repositoryXML
-	if err := xml.NewDecoder(body).Decode(&repository); err != nil {
-		return "", errors.NewAPIError("failed to parse Android repository metadata", err)
+	if err := xml.Unmarshal(data, &repository); err != nil {
+		return commandLineToolsArchive{}, errors.NewAPIError("failed to parse Android repository metadata", err)
 	}
 
-	hostOS := mapAndroidHostOS(platform.GetInfo().OS)
+	hostOS := s.hostOS
+	if hostOS == "" {
+		hostOS = mapAndroidHostOS(platform.GetInfo().OS)
+	}
 	type candidate struct {
-		url      string
+		archive  remoteArchive
 		revision revision
 	}
 
@@ -437,28 +653,69 @@ func (s *Service) resolveCommandLineToolsURL() (string, error) {
 			continue
 		}
 		for _, archive := range pkg.Archives.Archive {
-			if archive.HostOS.Value != hostOS {
+			if strings.TrimSpace(archive.HostOS.Value) != hostOS {
 				continue
 			}
-			if archive.Complete.URL == "" {
+			if strings.TrimSpace(archive.Complete.URL) == "" {
 				continue
 			}
-			candidates = append(candidates, candidate{
-				url:      "https://dl.google.com/android/repository/" + archive.Complete.URL,
-				revision: pkg.Revision,
-			})
+			candidates = append(candidates, candidate{archive: archive, revision: pkg.Revision})
 		}
 	}
 
 	if len(candidates) == 0 {
-		return "", errors.NewValidationError("no Android command-line tools archive found for " + hostOS)
+		return commandLineToolsArchive{}, errors.NewValidationError("no Android command-line tools archive found for " + hostOS)
 	}
 
-	sort.Slice(candidates, func(i, j int) bool {
+	sort.SliceStable(candidates, func(i, j int) bool {
 		return compareRevision(candidates[i].revision, candidates[j].revision) > 0
 	})
 
-	return candidates[0].url, nil
+	chosen := candidates[0].archive
+	archiveURL, err := resolveArchiveURL(base, chosen.Complete.URL)
+	if err != nil {
+		return commandLineToolsArchive{}, err
+	}
+	algorithm, digest, err := parseArchiveChecksum(chosen.Complete.Checksum)
+	if err != nil {
+		return commandLineToolsArchive{}, errors.NewAPIError(
+			"Android repository metadata has no usable checksum for "+chosen.Complete.URL, err)
+	}
+
+	return commandLineToolsArchive{url: archiveURL, algorithm: algorithm, checksum: digest}, nil
+}
+
+// resolveArchiveURL resolves an archive <url> against the repository manifest
+// URL. Google publishes bare file names; absolute URLs are only accepted when
+// they stay on the manifest's scheme and host.
+func resolveArchiveURL(base *url.URL, ref string) (string, error) {
+	parsed, err := url.Parse(strings.TrimSpace(ref))
+	if err != nil {
+		return "", errors.NewAPIError("invalid Android command-line tools archive URL "+ref, err)
+	}
+	resolved := base.ResolveReference(parsed)
+	if resolved.Scheme != base.Scheme || resolved.Host != base.Host {
+		return "", errors.NewValidationError(fmt.Sprintf("Android command-line tools archive URL %q is not hosted on %s", ref, base.Host))
+	}
+	return resolved.String(), nil
+}
+
+// parseArchiveChecksum maps a repository <checksum> element to a
+// pkg/checksum algorithm. A missing type attribute means SHA-1, which is what
+// repository2-1.xml publishes.
+func parseArchiveChecksum(c archiveChecksum) (checksum.Algorithm, string, error) {
+	digest := strings.ToLower(strings.TrimSpace(c.Value))
+	if digest == "" {
+		return "", "", fmt.Errorf("checksum is missing")
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Type)) {
+	case "", "sha1", "sha-1":
+		return checksum.SHA1, digest, nil
+	case "sha256", "sha-256":
+		return checksum.SHA256, digest, nil
+	default:
+		return "", "", fmt.Errorf("unsupported checksum type %q", c.Type)
+	}
 }
 
 func (s *Service) acceptLicenses(sdkRoot, javaHome string) error {
@@ -571,6 +828,20 @@ func (s *Service) missingPackages(sdkRoot string, packages []string) []string {
 		}
 	}
 	return missing
+}
+
+// alreadyInstalled is the unlocked fast path of Install: it reports whether
+// the command-line tools and packageID are both present, so there is nothing
+// to do. Skipping the SDK lock then keeps a read-only SDK (a preinstalled
+// image owned by another user) usable, since taking the lock creates and
+// opens a file in the SDK root. A false result, including a failed read,
+// only means the caller must take the lock and check again.
+func (s *Service) alreadyInstalled(sdkRoot, packageID string) bool {
+	if !s.fs.Exists(s.sdkManagerPath(sdkRoot)) {
+		return false
+	}
+	installed, err := s.packageInstalled(sdkRoot, packageID)
+	return err == nil && installed
 }
 
 func (s *Service) packageInstalled(sdkRoot, packageID string) (bool, error) {

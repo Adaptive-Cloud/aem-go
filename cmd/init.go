@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -166,14 +167,68 @@ func javaCommandVersion() string {
 	if err != nil {
 		return ""
 	}
+	return parseJavaVersionOutput(string(output))
+}
 
-	for _, line := range strings.Split(string(output), "\n") {
+// javaRuntimeVersionPattern matches the dotted numeric versions AEM's Java
+// service accepts in runtime.java.
+var javaRuntimeVersionPattern = regexp.MustCompile(`^[0-9]+(\.[0-9]+)*$`)
+
+// parseJavaVersionOutput extracts the runtime version from `java -version`
+// output, whose first relevant line looks like
+//
+//	openjdk version "17.0.2" 2022-01-18
+//	java version "1.8.0_392"
+//
+// Lines such as "Picked up JAVA_TOOL_OPTIONS" may precede it. The result is
+// normalized to the form setup resolves (see normalizeJavaRuntimeVersion), or
+// "" when no usable version is found.
+func parseJavaVersionOutput(output string) string {
+	for _, line := range strings.Split(output, "\n") {
 		fields := strings.Fields(line)
-		if len(fields) >= 3 && strings.HasSuffix(fields[0], "version") {
-			return strings.Trim(fields[2], "\"")
+		if len(fields) >= 3 && fields[1] == "version" && strings.HasPrefix(fields[2], "\"") {
+			return normalizeJavaRuntimeVersion(strings.Trim(fields[2], "\""))
 		}
 	}
 	return ""
+}
+
+// normalizeJavaRuntimeVersion converts a Java version string to the dotted
+// numeric form AEM uses for its Zulu installs: the legacy 1.N.0_U scheme of
+// Java 8 and earlier becomes N.0.U (1.8.0_392 -> 8.0.392, matching the
+// installed v8.0.392 directory), and pre-release or build suffixes are
+// dropped (23-ea -> 23, 17.0.12+7 -> 17.0.12). It returns "" for anything
+// that is still not a dotted numeric version.
+func normalizeJavaRuntimeVersion(version string) string {
+	version = strings.TrimSpace(version)
+	if cut := strings.IndexAny(version, "-+"); cut >= 0 {
+		version = version[:cut]
+	}
+	if strings.HasPrefix(version, "1.") {
+		legacy := strings.TrimPrefix(version, "1.")
+		update := ""
+		if underscore := strings.IndexByte(legacy, '_'); underscore >= 0 {
+			legacy, update = legacy[:underscore], legacy[underscore+1:]
+		}
+		parts := strings.Split(legacy, ".")
+		if len(parts) == 0 || parts[0] == "" {
+			return ""
+		}
+		minor := "0"
+		if len(parts) > 1 {
+			minor = parts[1]
+		}
+		version = parts[0]
+		if update != "" {
+			version += "." + minor + "." + update
+		} else if minor != "0" {
+			version += "." + minor
+		}
+	}
+	if !javaRuntimeVersionPattern.MatchString(version) {
+		return ""
+	}
+	return version
 }
 
 func mergeAndSortCandidates(candidates []runtimeCandidate) []runtimeCandidate {

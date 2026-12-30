@@ -10,7 +10,7 @@ import (
 
 func TestRunHooksExecutesCommandsInProjectDirectory(t *testing.T) {
 	dir := t.TempDir()
-	if err := runHooks(config.StringList{"echo complete > hook-result"}, dir, "preSetup"); err != nil {
+	if err := runHooks(config.StringList{"echo complete > hook-result"}, dir, "preSetup", os.Environ()); err != nil {
 		t.Fatalf("runHooks() error = %v", err)
 	}
 
@@ -24,7 +24,7 @@ func TestRunHooksExecutesCommandsInProjectDirectory(t *testing.T) {
 }
 
 func TestRunHooksReportsFailedCommand(t *testing.T) {
-	if err := runHooks(config.StringList{"exit 7"}, t.TempDir(), "postSetup"); err == nil {
+	if err := runHooks(config.StringList{"exit 7"}, t.TempDir(), "postSetup", os.Environ()); err == nil {
 		t.Fatal("runHooks() succeeded for failed hook")
 	}
 }

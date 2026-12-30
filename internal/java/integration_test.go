@@ -7,16 +7,20 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
 func TestInstallWithTemporaryAEMHomeAndMockedZuluDownload(t *testing.T) {
 	t.Setenv("AEM_HOME", t.TempDir())
 	archive := jdkTarGz(t, "zulu17/bin/java", []byte("java"))
+	archiveHash := sha256Hex(archive)
 	downloads := 0
 	var server *httptest.Server
 	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -28,7 +32,16 @@ func TestInstallWithTemporaryAEMHomeAndMockedZuluDownload(t *testing.T) {
 			if got := r.URL.Query().Get("arch"); got != "x64" {
 				t.Errorf("arch = %q, want x64", got)
 			}
-			_, _ = w.Write([]byte(`[{"name":"zulu17.tar.gz","download_url":"` + server.URL + `/zulu17.tar.gz","java_version":[17,0,12]}]`))
+			if got := r.URL.Query().Get("archive_type"); got != "tar.gz" {
+				t.Errorf("archive_type = %q, want tar.gz", got)
+			}
+			if got := r.URL.Query().Get("latest"); got != "true" {
+				t.Errorf("latest = %q, want true", got)
+			}
+			if got := r.URL.Query().Get("include_fields"); !strings.Contains(got, "sha256_hash") {
+				t.Errorf("include_fields = %q, want sha256_hash", got)
+			}
+			_, _ = w.Write([]byte(`[{"name":"zulu17.tar.gz","download_url":"` + server.URL + `/zulu17.tar.gz","java_version":[17,0,12],"lib_c_type":"glibc","sha256_hash":"` + archiveHash + `"}]`))
 		case "/zulu17.tar.gz":
 			downloads++
 			_, _ = w.Write(archive)
@@ -85,4 +98,9 @@ func jdkTarGz(t *testing.T, name string, contents []byte) []byte {
 		t.Fatal(err)
 	}
 	return buffer.Bytes()
+}
+
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
 }

@@ -50,6 +50,10 @@ func (n *NodeExtension) ListVersions(version *string) ([]string, error) {
 	if version != nil {
 		v := normalizeVersion(*version)
 		version = &v
+		if v == "v" {
+			// An empty filter lists everything, as before.
+			version = nil
+		}
 	}
 
 	releases, err := n.fetchReleases()
@@ -57,16 +61,13 @@ func (n *NodeExtension) ListVersions(version *string) ([]string, error) {
 		return nil, err
 	}
 
-	versions := make([]string, 0, 10)
+	versions := []string{}
 	for _, release := range releases {
 		if !n.supportsTarget(release) {
 			continue
 		}
-		if version == nil || strings.HasPrefix(release.Version, *version) {
+		if version == nil || matchesVersion(release.Version, *version) {
 			versions = append(versions, strings.TrimPrefix(release.Version, "v"))
-		}
-		if len(versions) == 10 {
-			break
 		}
 	}
 	return versions, nil
@@ -139,6 +140,13 @@ func normalizeVersion(version string) string {
 		return "v" + version
 	}
 	return version
+}
+
+// matchesVersion reports whether release equals requested or extends it by
+// further components, so "v18.2" matches v18.2.1 but not v18.20.0 and "v2"
+// matches v2.x but not v20.x. Both values carry the "v" prefix.
+func matchesVersion(release, requested string) bool {
+	return release == requested || strings.HasPrefix(release, requested+".")
 }
 
 func contains(values []string, expected string) bool {

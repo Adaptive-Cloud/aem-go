@@ -19,7 +19,11 @@ func newUpdateCmd() *cobra.Command {
 		Short: "Update the aem executable to the newest release",
 		Long: "Check the aem source-control releases for a newer version, download the\n" +
 			"matching release archive, verify it against the published checksums, and\n" +
-			"replace the running executable in place.",
+			"replace the running executable in place.\n\n" +
+			"The release's checksums.txt must carry a valid checksums.txt.sig signature\n" +
+			"from a trusted aem release key; otherwise the update is refused. Releases\n" +
+			"published before release signing have no signature: set " + selfupdate.AllowUnsignedEnv + "=1\n" +
+			"to install one anyway. An invalid signature is always refused.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			tempDir, err := fs.GetTempDir()

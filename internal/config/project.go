@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strings"
 )
 
@@ -49,6 +51,75 @@ type HooksConfig struct {
 	PostSetup StringList `json:"postSetup,omitempty"`
 }
 
+// The keys each object accepts. Canonical keys mirror aem.schema.json (a
+// test keeps them in sync); legacy keys are still read and migrated. Keys are
+// matched exactly, like the schema, even though encoding/json would match
+// them case-insensitively.
+var (
+	projectKeys       = []string{"$schema", "runtime", "android", "hooks"}
+	legacyProjectKeys = []string{"node", "jdk"}
+	runtimeKeys       = []string{"node", "java"}
+	androidKeys       = []string{"platforms", "buildTools", "ndk", "cmake", "systemImages"}
+	legacyAndroidKeys = []string{"sdk", "build-tool"}
+	systemImageKeys   = []string{"apiLevel", "variant", "architecture", "package"}
+	hooksKeys         = []string{"preSetup", "postSetup"}
+)
+
+// rejectUnknownKeys returns an error naming the first key of raw (in sorted
+// order) that is not one of the allowed lists. A key that differs from an
+// allowed one only by case gets a suggestion.
+func rejectUnknownKeys(raw map[string]json.RawMessage, section string, allowed ...[]string) error {
+	keys := make([]string, 0, len(raw))
+	for key := range raw {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+
+	for _, key := range keys {
+		known, suggestion := false, ""
+		for _, list := range allowed {
+			for _, candidate := range list {
+				if key == candidate {
+					known = true
+				} else if strings.EqualFold(key, candidate) {
+					suggestion = candidate
+				}
+			}
+		}
+		if known {
+			continue
+		}
+		where := "at the top level"
+		if section != "" {
+			where = "in " + section
+		}
+		if suggestion != "" {
+			return fmt.Errorf("unknown field %q %s (did you mean %q?)", key, where, suggestion)
+		}
+		return fmt.Errorf("unknown field %q %s", key, where)
+	}
+	return nil
+}
+
+// decodeObject unmarshals data as a JSON object into raw and checks its keys.
+func decodeObject(data []byte, section string, allowed ...[]string) (map[string]json.RawMessage, error) {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		if section == "" {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%s: %w", section, err)
+	}
+	if raw == nil {
+		// JSON null: nothing configured.
+		return map[string]json.RawMessage{}, nil
+	}
+	if err := rejectUnknownKeys(raw, section, allowed...); err != nil {
+		return nil, err
+	}
+	return raw, nil
+}
+
 type StringList []string
 
 func (s *StringList) UnmarshalJSON(data []byte) error {
@@ -81,8 +152,8 @@ func (c *ProjectConfig) UnmarshalJSON(data []byte) error {
 		Hooks   HooksConfig   `json:"hooks"`
 	}
 
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(data, &raw); err != nil {
+	raw, err := decodeObject(data, "", projectKeys, legacyProjectKeys)
+	if err != nil {
 		return err
 	}
 	var wire projectWire
@@ -125,8 +196,8 @@ func (c *AndroidConfig) UnmarshalJSON(data []byte) error {
 		BuildTool    StringList    `json:"build-tool"`
 	}
 
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(data, &raw); err != nil {
+	raw, err := decodeObject(data, "android", androidKeys, legacyAndroidKeys)
+	if err != nil {
 		return err
 	}
 	var wire androidWire
@@ -165,9 +236,46 @@ func (c *AndroidConfig) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+func (c *RuntimeConfig) UnmarshalJSON(data []byte) error {
+	raw, err := decodeObject(data, "runtime", runtimeKeys)
+	if err != nil {
+		return err
+	}
+	type runtimeWire RuntimeConfig
+	var wire runtimeWire
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	// The schema requires a non-empty string; omitting the key is how a
+	// project opts out of a runtime.
+	for _, field := range []struct {
+		key   string
+		value string
+	}{{"node", wire.Node}, {"java", wire.Java}} {
+		if _, present := raw[field.key]; present && strings.TrimSpace(field.value) == "" {
+			return fmt.Errorf("runtime.%s cannot be empty; remove it to skip this runtime", field.key)
+		}
+	}
+	*c = RuntimeConfig(wire)
+	return nil
+}
+
+func (i *SystemImage) UnmarshalJSON(data []byte) error {
+	if _, err := decodeObject(data, "android.systemImages", systemImageKeys); err != nil {
+		return err
+	}
+	type systemImageWire SystemImage
+	var wire systemImageWire
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	*i = SystemImage(wire)
+	return nil
+}
+
 func (c *HooksConfig) UnmarshalJSON(data []byte) error {
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(data, &raw); err != nil {
+	raw, err := decodeObject(data, "hooks", hooksKeys)
+	if err != nil {
 		return err
 	}
 	if err := requireStringArrays(raw, "preSetup", "postSetup"); err != nil {
@@ -196,11 +304,22 @@ func requireStringArrays(raw map[string]json.RawMessage, fields ...string) error
 	return nil
 }
 
+// Runtime version grammars, mirrored by the "pattern" of runtime.node and
+// runtime.java in aem.schema.json (a test keeps them in sync). Both accept a
+// dotted numeric version or prefix with an optional "v" ("20", "v20.19.4");
+// Java also accepts the legacy update form "1.8.0_392". The node and java
+// services apply the same rules, so a value that passes here is never
+// rejected later for its syntax, after preSetup hooks have already run.
+var (
+	nodeVersionPattern = regexp.MustCompile(`^v?[0-9]+(\.[0-9]+)*$`)
+	javaVersionPattern = regexp.MustCompile(`^v?([0-9]+(\.[0-9]+)*|1\.[1-8](\.[0-9]+)+_[0-9]+)$`)
+)
+
 func (c *ProjectConfig) Validate() error {
-	if err := validateVersion("runtime.node", c.Runtime.Node); err != nil {
+	if err := validateVersion("runtime.node", c.Runtime.Node, nodeVersionPattern, "20 or 20.19.4"); err != nil {
 		return err
 	}
-	if err := validateVersion("runtime.java", c.Runtime.Java); err != nil {
+	if err := validateVersion("runtime.java", c.Runtime.Java, javaVersionPattern, "17, 17.0.12 or 1.8"); err != nil {
 		return err
 	}
 	for _, entry := range []struct {
@@ -231,9 +350,14 @@ func (c *ProjectConfig) Validate() error {
 	return nil
 }
 
-func validateVersion(name, value string) error {
+// validateVersion checks a configured runtime version. An empty value means
+// the runtime is not configured.
+func validateVersion(name, value string, pattern *regexp.Regexp, example string) error {
 	if strings.TrimSpace(value) != value {
 		return fmt.Errorf("%s cannot begin or end with whitespace", name)
+	}
+	if value != "" && !pattern.MatchString(value) {
+		return fmt.Errorf("%s %q is not a version: expected digits separated by dots, optionally prefixed with v (for example %s); ranges and aliases such as ^20, >=18 or lts are not supported", name, value, example)
 	}
 	return nil
 }

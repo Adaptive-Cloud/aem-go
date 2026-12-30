@@ -4,7 +4,10 @@ project_name: aem
 
 before:
   hooks:
-    - go mod tidy
+    # Check, never modify: a release must build from exactly the tagged tree.
+    # `go mod tidy -diff` (Go 1.23+) prints the needed change and fails
+    # instead of rewriting go.mod/go.sum.
+    - go mod tidy -diff
 
 builds:
   - id: aem
@@ -36,6 +39,34 @@ archives:
 
 checksum:
   name_template: checksums.txt
+
+# Sign checksums.txt with the aem release key so `aem update` and
+# scripts/install.sh can reject a release whose archives and checksums were
+# replaced by someone holding only a GitHub token. The resulting
+# checksums.txt.sig is uploaded next to checksums.txt.
+#
+# The base64 private key comes from AEM_RELEASE_SIGNING_KEY. GoReleaser runs
+# sign commands with its own (inherited) environment, so the key is not
+# templated into the config, is never on a command line, and GoReleaser
+# redacts environment values from the command's output. releasesign fails
+# when the variable is unset or empty, and when the key is not one that
+# `aem update` trusts (selfupdate.TrustedReleaseKeys); it also checks the new
+# signature with the same releasesig.Verify call and keys as `aem update`.
+# GoReleaser signs before it publishes, so any of these failures stops the
+# release before a single asset is uploaded.
+signs:
+  - id: checksums
+    artifacts: checksum
+    cmd: go
+    args:
+      - run
+      - ./internal/tools/releasesign
+      - sign
+      - --in
+      - "${artifact}"
+      - --out
+      - "${signature}"
+    signature: "${artifact}.sig"
 
 changelog:
   sort: asc

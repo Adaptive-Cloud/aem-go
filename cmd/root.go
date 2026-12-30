@@ -9,16 +9,20 @@ import (
 	"aem/internal/manager"
 	nodesvc "aem/internal/node"
 	"aem/internal/setup"
+	"aem/pkg/errors"
 	"aem/pkg/filesystem"
 	"aem/pkg/logger"
 	"aem/pkg/process"
 	"context"
+	stderrors "errors"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/spf13/cobra"
@@ -34,6 +38,10 @@ var extensionMgr = manager.NewExtensionManager()
 
 var rootCmd = &cobra.Command{
 	Use: "aem",
+	// Errors are reported once, by Execute, on stderr. Usage is not printed
+	// for runtime failures such as a missing version or a network error.
+	SilenceUsage:  true,
+	SilenceErrors: true,
 	PersistentPreRun: func(cmd *cobra.Command, args []string) {
 		log = logger.New(debug)
 		fs = filesystem.New(log)
@@ -64,6 +72,9 @@ var availableCmd = &cobra.Command{
 
 		extension, exists := extensionMgr.GetExtension(module)
 		if !exists {
+			if module == "android" {
+				return fmt.Errorf("available does not support android; run sdkmanager --list to see Android SDK packages")
+			}
 			return fmt.Errorf("%s module does not exist", module)
 		}
 
@@ -72,22 +83,38 @@ var availableCmd = &cobra.Command{
 			return err
 		}
 
-		if len(versions) == 0 {
-			fmt.Println("This version is not found.")
-		}
-
-		if len(versions) > 10 {
-			for _, v := range versions[:10] {
-				fmt.Println(v)
-			}
-		} else {
-			for _, v := range versions {
-				fmt.Println(v)
-			}
-		}
-
-		return nil
+		return printAvailableVersions(cmd.OutOrStdout(), cmd.ErrOrStderr(), module, version, versions)
 	},
+}
+
+// maxAvailableVersions is how many remote versions `available` prints. The
+// extensions return every match, so the truncation note reports the real
+// total.
+const maxAvailableVersions = 10
+
+// printAvailableVersions writes up to maxAvailableVersions versions to out,
+// one per line. When more matched, a note naming the total goes to errOut so
+// that the version list on stdout stays machine-readable. No match is an
+// error so that scripts get a non-zero exit status.
+func printAvailableVersions(out, errOut io.Writer, module string, prefix *string, versions []string) error {
+	if len(versions) == 0 {
+		if prefix != nil && strings.TrimSpace(*prefix) != "" {
+			return errors.NewValidationError(fmt.Sprintf("no %s versions available matching %s", module, strings.TrimSpace(*prefix)))
+		}
+		return errors.NewValidationError(fmt.Sprintf("no %s versions available for this platform", module))
+	}
+
+	shown := versions
+	if len(shown) > maxAvailableVersions {
+		shown = shown[:maxAvailableVersions]
+	}
+	for _, v := range shown {
+		fmt.Fprintln(out, v)
+	}
+	if len(shown) < len(versions) {
+		fmt.Fprintf(errOut, "(showing %d of %d; pass a version prefix to narrow)\n", len(shown), len(versions))
+	}
+	return nil
 }
 
 var listCmd = &cobra.Command{
@@ -193,10 +220,14 @@ var useCmd = &cobra.Command{
 			if err != nil {
 				return err
 			}
-			if err := service.Use(version, symlinkPath); err != nil {
+			resolved, err := service.ResolveInstalled(version)
+			if err != nil {
 				return err
 			}
-			fmt.Printf("Using node %s\n", version)
+			if err := service.Use(resolved, symlinkPath); err != nil {
+				return err
+			}
+			fmt.Printf("Using node %s\n", strings.TrimPrefix(resolved, "v"))
 			return nil
 		case "java":
 			service := javasvc.NewService(log, installDir)
@@ -204,10 +235,14 @@ var useCmd = &cobra.Command{
 			if err != nil {
 				return err
 			}
-			if err := service.Use(normalizeJavaVersion(version), symlinkPath); err != nil {
+			resolved, err := service.ResolveInstalled(version)
+			if err != nil {
 				return err
 			}
-			fmt.Printf("Using java %s\n", strings.TrimPrefix(version, "v"))
+			if err := service.Use(resolved, symlinkPath); err != nil {
+				return err
+			}
+			fmt.Printf("Using java %s\n", strings.TrimPrefix(resolved, "v"))
 			return nil
 		default:
 			return fmt.Errorf("%s module does not exist", module)
@@ -225,11 +260,25 @@ var uninstallCmd = &cobra.Command{
 			return err
 		}
 
+		// Runtimes resolve the argument against installed versions first, so
+		// the message names what was actually removed ("20" -> 20.19.4).
+		// Unlike `use`, a prefix must match exactly one installed version:
+		// ResolveUninstall lists the candidates instead of picking the
+		// newest, and fails when nothing installed matches.
+		resolved := args[1]
 		switch args[0] {
 		case "node":
-			err = nodesvc.NewService(log, installDir).Uninstall(args[1])
+			service := nodesvc.NewService(log, installDir)
+			if resolved, err = service.ResolveUninstall(args[1]); err != nil {
+				return err
+			}
+			err = service.Uninstall(resolved)
 		case "java":
-			err = javasvc.NewService(log, installDir).Uninstall(args[1])
+			service := javasvc.NewService(log, installDir)
+			if resolved, err = service.ResolveUninstall(args[1]); err != nil {
+				return err
+			}
+			err = service.Uninstall(resolved)
 		case "android":
 			err = androidsvc.NewService(log, installDir).Uninstall(args[1], os.Getenv("JAVA_HOME"))
 		default:
@@ -242,7 +291,7 @@ var uninstallCmd = &cobra.Command{
 			fmt.Printf("Uninstalled Android SDK package %s\n", args[1])
 			return nil
 		}
-		fmt.Printf("Uninstalled %s %s\n", args[0], strings.TrimPrefix(args[1], "v"))
+		fmt.Printf("Uninstalled %s %s\n", args[0], strings.TrimPrefix(resolved, "v"))
 		return nil
 	},
 }
@@ -251,23 +300,13 @@ var currentCmd = &cobra.Command{
 	Use:   "current",
 	Short: "Show the current active runtimes",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		st, err := fs.GetState()
+		current, err := currentRuntimes()
 		if err != nil {
 			return err
 		}
 
-		nodeVersion, err := st.CurrentNodeVersion()
-		if err != nil {
-			return err
-		}
-
-		javaVersion, err := st.CurrentJavaVersion()
-		if err != nil {
-			return err
-		}
-
-		printCurrent("node", nodeVersion)
-		printCurrent("java", javaVersion)
+		printCurrent("node", current.nodeVersion)
+		printCurrent("java", current.javaVersion)
 
 		return nil
 	},
@@ -289,16 +328,7 @@ var doctorCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		st, err := fs.GetState()
-		if err != nil {
-			return err
-		}
-
-		nodeVersion, err := st.CurrentNodeVersion()
-		if err != nil {
-			return err
-		}
-		javaVersion, err := st.CurrentJavaVersion()
+		current, err := currentRuntimes()
 		if err != nil {
 			return err
 		}
@@ -307,8 +337,8 @@ var doctorCmd = &cobra.Command{
 		fmt.Printf("Current links: %s\n", currentRoot)
 		fmt.Printf("Node installed: %d\n", countInstalledDirs(filepath.Join(installDir, "node")))
 		fmt.Printf("Java installed: %d\n", countInstalledDirs(filepath.Join(installDir, "java")))
-		printDoctorRuntime("node", nodeVersion, filepath.Join(currentRoot, "node"))
-		printDoctorRuntime("java", javaVersion, filepath.Join(currentRoot, "java"))
+		printDoctorRuntime("node", current.nodeVersion, current.nodeLink)
+		printDoctorRuntime("java", current.javaVersion, current.javaLink)
 		androidService := androidsvc.NewService(log, installDir)
 		components, err := androidService.List()
 		if err != nil {
@@ -329,38 +359,175 @@ var doctorCmd = &cobra.Command{
 	},
 }
 
+// Exit codes returned by Execute.
+const (
+	exitOK          = 0
+	exitFailure     = 1
+	exitUsage       = 2
+	exitInvalid     = 3 // invalid, unknown, ambiguous or uninstalled version
+	exitNetwork     = 4 // download or remote metadata failure; may be transient
+	exitInterrupted = 130
+)
+
+var registerOnce sync.Once
+
+// registerCommands wires extensions, flags and subcommands into rootCmd. It
+// is idempotent so tests can drive rootCmd directly.
+func registerCommands() {
+	registerOnce.Do(func() {
+		extensionMgr.RegisterExtension("node", nodeext.NewNodeExtension())
+		extensionMgr.RegisterExtension("java", javaext.NewJavaExtension())
+
+		rootCmd.PersistentFlags().BoolVarP(&debug, "debug", "d", false, "enable verbose mode")
+
+		rootCmd.AddCommand(newInitCmd())
+		rootCmd.AddCommand(newVersionCmd())
+		rootCmd.AddCommand(newSetupCmd())
+		rootCmd.AddCommand(availableCmd)
+		rootCmd.AddCommand(listCmd)
+		rootCmd.AddCommand(installCmd)
+		rootCmd.AddCommand(useCmd)
+		rootCmd.AddCommand(uninstallCmd)
+		rootCmd.AddCommand(currentCmd)
+		rootCmd.AddCommand(doctorCmd)
+		rootCmd.AddCommand(newUpdateCmd())
+
+		markUsageErrors(rootCmd)
+	})
+}
+
 func Execute() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	process.SetContext(ctx)
+	registerCommands()
 
-	nodeExtension := nodeext.NewNodeExtension()
-	javaExtension := javaext.NewJavaExtension()
-	extensionMgr.RegisterExtension("node", nodeExtension)
-	extensionMgr.RegisterExtension("java", javaExtension)
+	code := runCommand(ctx, rootCmd, os.Stderr)
+	stop()
+	if code != exitOK {
+		os.Exit(code)
+	}
+}
 
-	rootCmd.PersistentFlags().BoolVarP(&debug, "debug", "d", false, "enable verbose mode")
+// runCommand executes root and reports a failure once, as a single
+// "aem: <message>" line on stderr, and returns the process exit code.
+// Argument and flag mistakes add a pointer to --help and exit with 2; an
+// interrupted command exits with 130; validation errors (an invalid,
+// unknown, ambiguous or uninstalled version) exit with 3; download and
+// remote API errors exit with 4; every other failure exits with 1.
+func runCommand(ctx context.Context, root *cobra.Command, stderr io.Writer) int {
+	executed, err := root.ExecuteContextC(ctx)
+	if err == nil {
+		return exitOK
+	}
 
-	rootCmd.AddCommand(newInitCmd())
-	rootCmd.AddCommand(newVersionCmd())
-	rootCmd.AddCommand(newSetupCmd())
-	rootCmd.AddCommand(availableCmd)
-	rootCmd.AddCommand(listCmd)
-	rootCmd.AddCommand(installCmd)
-	rootCmd.AddCommand(useCmd)
-	rootCmd.AddCommand(uninstallCmd)
-	rootCmd.AddCommand(currentCmd)
-	rootCmd.AddCommand(doctorCmd)
-	rootCmd.AddCommand(newUpdateCmd())
+	fmt.Fprintf(stderr, "aem: %v\n", err)
+	var usage *usageError
+	switch {
+	case stderrors.As(err, &usage) || strings.HasPrefix(err.Error(), "unknown command "):
+		if executed == nil {
+			executed = root
+		}
+		fmt.Fprintf(stderr, "Run '%s --help' for usage.\n", executed.CommandPath())
+		return exitUsage
+	// A cancelled download surfaces as a DOWNLOAD_ERROR, and a killed child
+	// process as "signal: killed", so cancellation is checked before the
+	// error kinds and also inferred from the cancelled context.
+	case isCancellation(err) || ctx.Err() != nil:
+		return exitInterrupted
+	}
+	switch aemErrorType(err) {
+	case "VALIDATION_ERROR":
+		return exitInvalid
+	case "DOWNLOAD_ERROR", "API_ERROR":
+		return exitNetwork
+	default:
+		return exitFailure
+	}
+}
 
-	if err := rootCmd.ExecuteContext(ctx); err != nil {
-		if log != nil {
-			log.Fatal("Command execution failed: %v", err)
-		} else {
-			fmt.Printf("Error: %v\n", err)
-			os.Exit(1)
+// isCancellation reports whether err is, or wraps, context.Canceled. It also
+// follows AEMError causes, which do not implement Unwrap.
+func isCancellation(err error) bool {
+	for err != nil {
+		if stderrors.Is(err, context.Canceled) {
+			return true
+		}
+		var aemErr *errors.AEMError
+		if !stderrors.As(err, &aemErr) {
+			return false
+		}
+		err = aemErr.Cause
+	}
+	return false
+}
+
+// aemErrorType returns the Type of the outermost AEMError in err's chain, or
+// "" when there is none.
+func aemErrorType(err error) string {
+	var aemErr *errors.AEMError
+	if stderrors.As(err, &aemErr) {
+		return aemErr.Type
+	}
+	return ""
+}
+
+// usageError marks a command-line mistake (wrong argument count, unknown
+// flag) as opposed to a failure while running the command.
+type usageError struct {
+	err error
+}
+
+func (e *usageError) Error() string { return e.err.Error() }
+func (e *usageError) Unwrap() error { return e.err }
+
+// markUsageErrors wraps the argument validators of cmd and its children and
+// installs a flag error handler so that both kinds of mistakes are reported
+// as usage errors.
+func markUsageErrors(cmd *cobra.Command) {
+	cmd.SetFlagErrorFunc(func(_ *cobra.Command, err error) error {
+		return &usageError{err: err}
+	})
+	if validate := cmd.Args; validate != nil {
+		cmd.Args = func(c *cobra.Command, args []string) error {
+			if err := validate(c, args); err != nil {
+				return &usageError{err: err}
+			}
+			return nil
 		}
 	}
+	for _, child := range cmd.Commands() {
+		markUsageErrors(child)
+	}
+}
+
+type runtimeState struct {
+	nodeVersion, nodeLink string
+	javaVersion, javaLink string
+}
+
+// currentRuntimes reads the active Node.js and Java versions from the same
+// links `use` and `setup` write, so AEM_NODE_SYMLINK and AEM_JAVA_SYMLINK
+// are honored.
+func currentRuntimes() (runtimeState, error) {
+	installDir, err := fs.GetInstallDir()
+	if err != nil {
+		return runtimeState{}, err
+	}
+
+	var current runtimeState
+	if current.nodeLink, err = resolveRuntimeSymlinkPath("AEM_NODE_SYMLINK", "node"); err != nil {
+		return runtimeState{}, err
+	}
+	if current.nodeVersion, err = nodesvc.NewService(log, installDir).CurrentAt(current.nodeLink); err != nil {
+		return runtimeState{}, err
+	}
+	if current.javaLink, err = resolveRuntimeSymlinkPath("AEM_JAVA_SYMLINK", "java"); err != nil {
+		return runtimeState{}, err
+	}
+	if current.javaVersion, err = javasvc.NewService(log, installDir).CurrentAt(current.javaLink); err != nil {
+		return runtimeState{}, err
+	}
+	return current, nil
 }
 
 func printCurrent(name, version string) {
@@ -399,7 +566,7 @@ func legacyVersionsExists(aemHome string) bool {
 }
 
 func resolveRuntimeSymlinkPath(envName, module string) (string, error) {
-	if value := os.Getenv(envName); value != "" {
+	if value := strings.TrimSpace(os.Getenv(envName)); value != "" {
 		return value, nil
 	}
 
@@ -409,13 +576,6 @@ func resolveRuntimeSymlinkPath(envName, module string) (string, error) {
 	}
 
 	return filepath.Join(currentRoot, module), nil
-}
-
-func normalizeJavaVersion(version string) string {
-	if strings.HasPrefix(version, "v") {
-		return version
-	}
-	return "v" + version
 }
 
 func newSetupCmd() *cobra.Command {
