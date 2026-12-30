@@ -13,7 +13,7 @@ type Logger struct {
 func New(debug bool) *Logger {
 	return &Logger{
 		debug:  debug,
-		logger: log.New(os.Stdout, "", log.LstdFlags),
+		logger: log.New(os.Stderr, "", log.LstdFlags),
 	}
 }
 

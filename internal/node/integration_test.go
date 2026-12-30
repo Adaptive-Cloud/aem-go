@@ -7,6 +7,9 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -24,6 +27,8 @@ func TestInstallWithTemporaryAEMHomeAndMockedNodeDownload(t *testing.T) {
 			_, _ = w.Write([]byte(`<a href="v20.19.4/">v20.19.4/</a>`))
 		case "/dist/v20.19.4":
 			_, _ = w.Write([]byte(`<a href="/dist/v20.19.4/node-v20.19.4-linux-x64.tar.gz">archive</a>`))
+		case "/dist/v20.19.4/SHASUMS256.txt":
+			_, _ = w.Write(shasums("node-v20.19.4-linux-x64.tar.gz", archive))
 		case "/dist/v20.19.4/node-v20.19.4-linux-x64.tar.gz":
 			downloads++
 			_, _ = w.Write(archive)
@@ -63,6 +68,13 @@ func TestInstallWithTemporaryAEMHomeAndMockedNodeDownload(t *testing.T) {
 	if downloads != 1 {
 		t.Fatalf("downloads = %d, want one", downloads)
 	}
+}
+
+// shasums renders a SHASUMS256.txt body in the format nodejs.org publishes,
+// with an unrelated entry first so lookup by name is exercised.
+func shasums(name string, data []byte) []byte {
+	sum := sha256.Sum256(data)
+	return []byte(fmt.Sprintf("%064x  node-other.tar.xz\n%s  %s\n", 0, hex.EncodeToString(sum[:]), name))
 }
 
 func tarGz(t *testing.T, name string, contents []byte) []byte {

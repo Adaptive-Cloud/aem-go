@@ -7,10 +7,9 @@ import (
 	"aem/pkg/version"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
+	"sync/atomic"
 )
 
 type FileSystem struct {
@@ -60,6 +59,12 @@ func (fs *FileSystem) Move(src, dst string) error {
 	return nil
 }
 
+// CreateSymlink points link at target, replacing an existing link without a
+// window in which link is missing. On POSIX systems the new link is created at
+// a temporary sibling name and renamed over the old one, which is atomic. On
+// Windows the replacement is created before the old link is removed and the
+// previous target is restored if the swap fails, so a failed switch never
+// leaves the path without a link.
 func (fs *FileSystem) CreateSymlink(link, target string) error {
 	fs.logger.Debug("Creating symlink: %s -> %s", link, target)
 
@@ -70,13 +75,12 @@ func (fs *FileSystem) CreateSymlink(link, target string) error {
 	// Replace an existing link, but never remove a regular file or directory at
 	// the configured link path. A custom AEM_*_SYMLINK path may point anywhere
 	// on disk, so treating every existing path as replaceable would be unsafe.
+	existing := false
 	if info, err := os.Lstat(link); err == nil {
 		if !isReplaceableLink(link, info) {
 			return errors.NewFileSystemError("refusing to replace non-symlink path", nil)
 		}
-		if err := os.Remove(link); err != nil {
-			return errors.NewFileSystemError("failed to remove existing symlink", err)
-		}
+		existing = true
 	} else if !os.IsNotExist(err) {
 		return errors.NewFileSystemError("failed to inspect existing symlink path", err)
 	}
@@ -87,30 +91,42 @@ func (fs *FileSystem) CreateSymlink(link, target string) error {
 		return errors.NewFileSystemError("failed to get absolute path", err)
 	}
 
-	// Create symlink
-	if err := os.Symlink(absTarget, link); err != nil {
-		if runtime.GOOS == "windows" {
-			// Directory junctions do not require Developer Mode or an elevated
-			// shell. They provide the same activation semantics for AEM's managed
-			// runtime directories when Windows refuses a symbolic link.
-			if junctionErr := createWindowsJunction(link, absTarget); junctionErr == nil {
-				return nil
-			} else {
-				return errors.NewFileSystemError("failed to create symlink or directory junction on Windows", fmt.Errorf("symlink: %w; junction: %v", err, junctionErr))
-			}
-		}
+	if err := replaceLink(link, absTarget, existing); err != nil {
 		return errors.NewFileSystemError("failed to create symlink", err)
 	}
 
 	return nil
 }
 
-func createWindowsJunction(link, target string) error {
-	command := exec.Command("cmd", "/C", "mklink", "/J", link, target)
-	if output, err := command.CombinedOutput(); err != nil {
-		return fmt.Errorf("mklink /J failed: %w: %s", err, strings.TrimSpace(string(output)))
+var tempLinkCounter atomic.Uint64
+
+// tempLinkName returns a sibling path of link that is unique to this process
+// and call, used to stage a replacement link before swapping it in.
+func tempLinkName(link string) string {
+	return fmt.Sprintf("%s.aem-tmp-%d-%d", link, os.Getpid(), tempLinkCounter.Add(1))
+}
+
+// SafeJoin joins elem onto root and returns the cleaned result. It returns an
+// error when any element is absolute, or when the result is not strictly
+// inside root (for example because of ".." components, or because the result
+// is root itself). It is a lexical check and does not resolve symlinks.
+func SafeJoin(root string, elem ...string) (string, error) {
+	if strings.TrimSpace(root) == "" {
+		return "", errors.NewValidationError("path root must not be empty")
 	}
-	return nil
+	cleanRoot := filepath.Clean(root)
+	for _, e := range elem {
+		if filepath.IsAbs(e) || filepath.VolumeName(e) != "" || strings.HasPrefix(e, "/") || strings.HasPrefix(e, `\`) {
+			return "", errors.NewValidationError(fmt.Sprintf("path element %q must be relative", e))
+		}
+	}
+
+	joined := filepath.Join(append([]string{cleanRoot}, elem...)...)
+	rel, err := filepath.Rel(cleanRoot, joined)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", errors.NewValidationError(fmt.Sprintf("path %q is not inside %q", filepath.Join(elem...), cleanRoot))
+	}
+	return joined, nil
 }
 
 func (fs *FileSystem) extractModuleVersion(target string) (string, string) {

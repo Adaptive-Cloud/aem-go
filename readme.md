@@ -202,9 +202,12 @@ curl -fsSL https://raw.githubusercontent.com/Adaptive-Cloud/aem-go/refs/heads/ma
 ```
 
 On macOS and Linux, the installer downloads the matching released `aem` binary,
-verifies it against the published checksum, installs it to
+verifies the release signature and the published checksum, installs it to
 `$AEM_HOME/bin/aem` (default: `~/.aem/bin/aem`), and updates the detected Bash
-or Zsh profile. Open a new terminal after it completes.
+or Zsh profile. Open a new terminal after it completes. The signature is
+checked with OpenSSL 3 when available and otherwise with `bc` (present on
+macOS and most Linux systems); if neither exists the installer refuses to
+continue. See [Verifying Releases](#verifying-releases).
 
 On Windows, run this in PowerShell:
 
@@ -212,14 +215,17 @@ On Windows, run this in PowerShell:
 irm https://raw.githubusercontent.com/Adaptive-Cloud/aem-go/refs/heads/main/scripts/install.ps1 | iex
 ```
 
-The Windows installer downloads and verifies the matching released binary, then
-sets persistent per-user environment variables; open a new terminal afterwards.
+The Windows installer downloads the matching released binary, verifies the
+release signature and its SHA-256 checksum, then sets persistent per-user
+environment variables; open a new terminal afterwards.
 
 The macOS/Linux installer retains an existing `ANDROID_HOME`; if it is not
 set, it asks for an existing Android SDK directory and configures
-`ANDROID_HOME` and `ANDROID_SDK_ROOT` to that location. Pass
-`--android-home PATH` for non-interactive installation. It adds the SDK's
-`platform-tools` and command-line-tools directories to `PATH`. Use
+`ANDROID_HOME` and `ANDROID_SDK_ROOT` to that location, and adds the SDK's
+`platform-tools` and command-line-tools directories to `PATH`. Android
+integration is optional: leave the prompt empty, pass `--no-android`, or run
+without a terminal to skip it. Pass `--android-home PATH` to configure it
+non-interactively; a path that does not exist is an error. Use
 `--aem-home PATH` on macOS/Linux or `-AemHome PATH` on Windows to use another
 AEM directory. By default, both installers use the latest release. Pass
 `--version 1.2.3` on macOS/Linux or `-Version 1.2.3` on Windows to install a
@@ -239,15 +245,19 @@ retain installed runtimes and SDKs by default:
 ```
 
 Pass `--remove-data` (macOS/Linux) or `-RemoveData` (Windows) to also delete
-the selected `AEM_HOME` directory and every AEM-managed runtime and SDK.
+the selected `AEM_HOME` directory and every AEM-managed runtime and SDK. As a
+safety check, it refuses to delete `/`, your home directory or one of its
+parents, or a directory that does not look like an AEM home (one containing
+`sys_installed/` or the installer's `env.sh` or state), and stops before
+changing anything.
 
 ### Release Archives
 
 Tagged releases publish standalone archives for Linux, macOS, and Windows
 (AMD64 and ARM64 where supported). Download the archive matching your machine
 from the [GitHub Releases page](https://github.com/Adaptive-Cloud/aem-go/releases),
-then verify it against the published `checksums.txt` before adding the extracted
-directory to your `PATH`. Use `aem version` to see the installed build version,
+then verify it as described in [Verifying Releases](#verifying-releases) before
+adding the extracted directory to your `PATH`. Use `aem version` to see the installed build version,
 commit, and build date.
 
 ### Build from Source
@@ -260,9 +270,11 @@ the same environment integration as the release installer:
 ./scripts/build.sh --android-home /path/to/Android/sdk
 ```
 
-Source builds bundle the version reported by `git describe` (derived from the
-nearest tag), the commit, and the build date, so `aem version` identifies the
-exact checkout the executable came from.
+Source builds bundle a version derived from `git describe` (the nearest tag),
+the commit, and the build date, so `aem version` identifies the exact checkout
+the executable came from. Commits past the tag and local changes are recorded
+as build metadata, for example `1.0.5+3.g65cbfc0.dirty`; a checkout without
+tags reports `dev+g65cbfc0`.
 
 Pass `--aem-home PATH`, `--profile PATH`, or `--no-profile` as needed:
 
@@ -336,7 +348,16 @@ to install and configure the environment defined by the generated `aem.json`.
 ```bash
 aem available node
 aem available java
+aem available node 20     # only 20.x releases
 ```
+
+`available` prints the newest 10 matching versions, one per line on stdout.
+When more versions match, a note such as
+`(showing 10 of 312; pass a version prefix to narrow)` is written to stderr so
+the list stays easy to parse. A prefix matches whole version components, so
+`20` matches 20.x but not 200.x. When nothing matches, `available` reports an
+error and exits with a non-zero status. Android packages are not listed here;
+use `sdkmanager --list` to discover Android SDK package IDs.
 
 ### Install a Runtime
 
@@ -350,7 +371,13 @@ aem install java 17
 ```bash
 aem use node 20.11.1
 aem use java 17.0.15
+aem use node 20           # the newest installed 20.x
 ```
+
+`use` matches the argument against installed versions on whole version
+components and selects the newest match, then prints the version it
+activated (for example `Using node 20.19.4`). It fails when no installed
+version matches; run `aem install` first.
 
 ### Show Installed Versions
 
@@ -368,14 +395,22 @@ aem uninstall java 17.0.15
 aem uninstall android "platforms;android-37.1"
 ```
 
-For safety, AEM refuses to remove a runtime selected through `aem use` or
-`aem setup`. Switch to another version first.
+A runtime argument may be an exact version or a prefix such as `20`, matched
+on version-component boundaries. Unlike `aem use`, a prefix must match exactly
+one installed version: when several match (for example `20` with 20.9.0 and
+20.19.4 installed), nothing is removed and AEM lists the candidates so you can
+pass the exact version. AEM prints the version it removed and fails, with exit
+status 3, when nothing installed matches or the prefix is ambiguous. For safety, AEM refuses to remove a runtime selected through
+`aem use` or `aem setup`. Switch to another version first.
 
 ### Show Currently Active Runtimes
 
 ```bash
 aem current
 ```
+
+`current` and `doctor` read the same links that `use` and `setup` write, so
+they honor `AEM_NODE_SYMLINK` and `AEM_JAVA_SYMLINK`.
 
 ### Inspect Local Environment
 
@@ -395,11 +430,20 @@ aem update --version 1.2.3   # switch to a specific release
 ```
 
 The update targets the release assets published on the project's GitHub
-Releases page for the detected operating system and architecture, verifies the
-archive against the release checksums, and then swaps the running executable.
-The previous executable is restored automatically if the swap fails. Reinstall
-the same version, downgrade, or replace a development build by adding
-`--force`.
+Releases page for the detected operating system and architecture. It first
+checks the Ed25519 signature `checksums.txt.sig` on the release's
+`checksums.txt` against the release key built into `aem`, then downloads the
+archive, verifies its SHA-256 checksum, and swaps the running executable. A
+release with a missing or invalid signature is refused (exit status `3`)
+before the archive is downloaded. The previous executable is restored
+automatically if the swap fails. Reinstall the same version, downgrade, or
+replace a development build by adding `--force`.
+
+Releases published before release signing have no `checksums.txt.sig`. To
+install one of those anyway, run `AEM_ALLOW_UNSIGNED_UPDATE=1 aem update ...`;
+AEM then prints a warning and relies on the checksum alone. The variable only
+accepts the value `1`, and it never overrides a signature that is present but
+invalid.
 
 ### Set Up the Current Project
 
@@ -427,6 +471,68 @@ If a requested dependency is missing, AEM downloads and installs it automaticall
 | `aem update`    | Self-update the aem executable to the newest release        |
 
 > Commands and flags may evolve during development. Run `aem --help` for the latest usage information.
+
+### Errors and Exit Status
+
+Command output goes to stdout. When a command fails, AEM prints one
+`aem: <message>` line to stderr; usage text is shown only on request
+(`aem <command> --help`). The exit status is:
+
+| Status | Meaning |
+| --- | --- |
+| `0` | Success |
+| `1` | The command failed for another reason (for example a filesystem error or an invalid `aem.json`) |
+| `2` | The command line was invalid (wrong number of arguments, unknown flag or command) |
+| `3` | The requested version or package was rejected: invalid, not available, not installed, or an ambiguous prefix. Retrying will not help |
+| `4` | A download or remote metadata request failed (network error, HTTP error, or a download that failed verification). Retrying may help |
+| `130` | The command was interrupted (Ctrl-C or SIGTERM) |
+
+### Running AEM Concurrently
+
+Several `aem` processes can share one `AEM_HOME` or Android SDK (two
+terminals, an IDE task next to a shell, parallel CI steps). AEM serializes the
+commands that change shared state instead of letting them race:
+
+* `install`, `use`, and `uninstall` take a lock per runtime, so Node.js and
+  Java operations run one at a time per runtime but never block each other.
+  `aem setup` takes each runtime's lock in turn.
+* Android SDK operations (`install`, `uninstall`, and the Android part of
+  `setup`, including the command-line tools bootstrap) take a lock per SDK.
+* `aem update` takes a lock while it downloads, verifies, and replaces the
+  executable.
+
+Read-only commands (`list`, `current`, `available`, `doctor`, `update
+--check`) never wait. While a command waits it prints, for example:
+
+```text
+Waiting for another aem process to finish with node (lock: /home/me/.aem/locks/node.lock)
+```
+
+It continues on its own once the other process finishes, and re-checks what is
+installed first, so a version the other process just installed is reused
+instead of downloaded again. Press Ctrl-C to stop waiting (exit status `130`).
+
+The lock files are:
+
+| Lock | Protects |
+| --- | --- |
+| `$AEM_HOME/locks/node.lock` | Node.js install, use, and uninstall |
+| `$AEM_HOME/locks/java.lock` | Java install, use, and uninstall |
+| `$AEM_HOME/locks/selfupdate.lock` | `aem update` |
+| `.aem.update.lock` (`.aem.exe.update.lock` on Windows) next to the executable | Replacing that executable during `aem update` |
+| `<ANDROID_HOME>/.aem-sdk.lock` | Android SDK operations on that SDK |
+| `<ANDROID_HOME>/cmdline-tools/.aem-install.lock` | Android command-line tools bootstrap |
+
+The Android locks live in the SDK, so every AEM using that SDK honors them
+whatever its `AEM_HOME`; likewise the executable lock serializes updates of
+one binary run with different `AEM_HOME`s. Android commands with nothing to do
+(every requested package already installed) take no lock, so a preinstalled
+SDK you cannot write to still works. Lock files are created with mode `0666`
+less your umask, so members of a group sharing an SDK can all use them, and a
+lock file you can only read is still locked through a read-only handle. A lock is held through an open file, so the operating
+system releases it when the process exits, even if it crashes or is killed;
+there are no stale locks to clean up. The files themselves stay on disk; do not
+delete them while AEM may be running.
 
 ## Project Configuration
 
@@ -480,6 +586,15 @@ The `aem.json` file should normally be committed to source control so that the p
 `$schema` points editors and JSON tooling to the AEM schema. `runtime`,
 `android`, and `hooks` are optional, so a project can declare only the pieces
 it needs.
+
+AEM validates `aem.json` like the schema does: an unknown or misspelled key at
+any level (for example `"nodejs"` or `"buildtools"`) is an error rather than
+being ignored, and key names are case-sensitive. `runtime.node` and
+`runtime.java` must be non-empty strings; omit a key to skip that runtime.
+Runtime versions are numeric, optionally prefixed with `v`: a full version
+(`20.19.4`) or a prefix (`20`, `17.0`). `runtime.java` also accepts the legacy
+`1.8` and `1.8.0_392` forms. Ranges and aliases such as `^20`, `>=18` or `lts`
+are rejected when `aem.json` is loaded, before any hook runs.
 
 ### Migrating Legacy Configuration
 
@@ -755,6 +870,16 @@ after setup completes. Both fields are ordered arrays of shell commands that
 run from the directory containing `aem.json`. A failed hook stops setup and is
 reported as an error. Leave a field as an empty array when no hook is required.
 
+`preSetup` hooks inherit the caller's environment. `postSetup` hooks run with
+the environment setup just produced, even when shell integration is not
+loaded (for example in CI): the active Node.js and JDK `bin` directories come
+first on `PATH`, `JAVA_HOME` points at the active JDK, and `ANDROID_HOME` and
+`ANDROID_SDK_ROOT` name the SDK setup used when `android` is configured.
+
+Hooks run through `sh -c` on macOS and Linux and through `cmd /S /C` on
+Windows. On Windows the hook text is passed to `cmd.exe` unchanged, so quoted
+paths such as `"C:\Program Files\tool\run.cmd" --flag` work as typed.
+
 ## Environment Setup
 
 When running:
@@ -814,6 +939,10 @@ AEM-managed installations may be organized approximately as:
 ├── current/
 │   ├── node
 │   └── java
+├── locks/
+│   ├── node.lock
+│   ├── java.lock
+│   └── selfupdate.lock
 ├── sys_installed/
 │   ├── node/
 │   └── java/
@@ -901,10 +1030,14 @@ running tools that require Node or Java.
 
 On Windows, `scripts/install.ps1` persists the same values for the current user
 and adds `%AEM_HOME%\bin`, `%AEM_HOME%\current\node`,
-`%AEM_HOME%\current\java\bin`, and Android tool directories to the user
-`Path`. Restart PowerShell, Command Prompt, Windows Terminal, and IDE terminals
-after running it. The Windows installer uses `%AEM_HOME%\current\android` as
-the managed SDK directory unless `ANDROID_HOME` is overridden.
+`%AEM_HOME%\current\java\bin`, and Android tool directories to the front of
+the user `Path`, moving entries an earlier install appended at the end. Restart
+PowerShell, Command Prompt, Windows Terminal, and IDE terminals after running
+it. The Windows installer keeps an `ANDROID_HOME` or `ANDROID_SDK_ROOT` already
+set at user or machine scope. One set only in the installing PowerShell
+session is persisted for the current user, with its tool directories on the
+user `Path`; otherwise it uses `%AEM_HOME%\current\android` as the managed SDK
+directory.
 
 If you configure links manually, point `AEM_NODE_SYMLINK` and
 `AEM_JAVA_SYMLINK` at safe, dedicated directory-link paths. AEM refuses to
@@ -918,6 +1051,20 @@ distribution. Java JDKs come from Azul Zulu's public metadata API. Android
 components are installed through Google's Android command-line tools. AEM
 selects artifacts for the detected operating system and architecture; an
 unsupported target fails instead of silently choosing another platform.
+
+Every archive AEM downloads itself is verified before it is extracted: Node.js
+archives against the release's `SHASUMS256.txt`, Zulu JDKs against the SHA-256
+published by the Azul metadata API, and the Android command-line tools against
+the checksum in Google's repository manifest (`sdkmanager` verifies the other
+Android packages). A mismatch aborts the installation. Transient network
+failures are retried a few times, and a download is only moved into place once
+it is complete.
+
+On Linux, AEM detects musl-based systems such as Alpine and installs the musl
+builds of Zulu JDKs there. The official Node.js distribution publishes no musl
+builds, so `aem install node` fails with an explanatory error on such systems;
+install Node.js with the system package manager instead. Set `AEM_LIBC=musl`
+or `AEM_LIBC=gnu` to override the detection.
 
 Downloads are staged in `$AEM_HOME/tmp` and removed after an installation.
 AEM has no persistent offline artifact cache yet, so a missing runtime or
@@ -951,6 +1098,15 @@ runtime links, and discovered Android components.
 * **A download fails:** check network/proxy settings, rerun with `aem --debug`,
   and retry. Staging files in `$AEM_HOME/tmp` are safe to remove after AEM is
   no longer running.
+* **AEM keeps printing "Waiting for another aem process":** another `aem`
+  command is working on the same runtime or SDK (for example a long download
+  or `sdkmanager` run). Let it finish, or stop that process; its lock is
+  released as soon as it exits. See
+  [Running AEM Concurrently](#running-aem-concurrently).
+* **`aem update` refuses a release without `checksums.txt.sig`:** the release
+  predates release signing. Install it with `AEM_ALLOW_UNSIGNED_UPDATE=1` only
+  if you trust it. A signature that fails to verify means the download must not
+  be trusted; it cannot be overridden.
 
 ## Configuration Philosophy
 
@@ -991,6 +1147,102 @@ AEM should **not**:
 * Infer dependency versions from a framework.
 
 The project configuration is the source of truth.
+
+## Releases
+
+Tagged releases are built by GoReleaser in the `release` GitHub Actions
+workflow. Each release publishes the archives, a `checksums.txt` with their
+SHA-256 hashes, `checksums.txt.sig` (an Ed25519 signature of `checksums.txt`),
+and a GitHub build-provenance attestation for the archives and
+`checksums.txt`.
+
+### Verifying Releases
+
+What each path checks:
+
+| Path | Signature on `checksums.txt` | SHA-256 of the archive |
+| --- | --- | --- |
+| `aem update` | Always, against the keys built into `aem` | Yes |
+| `scripts/install.sh` | Always, against the keys listed in the script: with OpenSSL 3 (on `PATH` or Homebrew's `openssl@3`) or, otherwise, with `bc`. With neither it refuses to install unless `AEM_ALLOW_UNVERIFIED_INSTALL=1` is set | Yes |
+| `scripts/install.ps1` | Always, against the keys listed in the script, with a built-in PowerShell Ed25519 verifier | Yes |
+
+All three refuse a release that has no `checksums.txt.sig` unless
+`AEM_ALLOW_UNSIGNED_UPDATE=1` is set. Use it only for releases published
+before release signing:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Adaptive-Cloud/aem-go/refs/heads/main/scripts/install.sh | AEM_ALLOW_UNSIGNED_UPDATE=1 bash
+```
+
+A signature that is present but malformed, made by an untrusted key, or does
+not match `checksums.txt` is always refused; no variable overrides that.
+`AEM_ALLOW_UNVERIFIED_INSTALL=1` only lets `install.sh` continue when the
+machine has no way to check the signature (neither OpenSSL 3 nor `bc`); it
+then checks only the SHA-256 checksum, so verify the archive's build
+provenance yourself first (below). Always run the install scripts from the
+repository URLs above, not from a release: the scripts carry the trusted keys.
+
+To verify a downloaded archive by hand, check its build provenance with the
+GitHub CLI:
+
+```bash
+gh attestation verify aem_1.2.3_linux_amd64.tar.gz --repo Adaptive-Cloud/aem-go
+```
+
+Or, from a source checkout, verify the signature with the `releasesign` tool
+and then the checksum. Pass the paths of the downloaded `checksums.txt` and
+`checksums.txt.sig`; `--aem-keys` checks them against the keys `aem update`
+trusts (`internal/selfupdate/trusted_keys.go`):
+
+```bash
+go run ./internal/tools/releasesign verify --in checksums.txt \
+  --sig checksums.txt.sig --aem-keys
+grep ' aem_1.2.3_linux_amd64.tar.gz$' checksums.txt | sha256sum --check   # macOS: shasum -a 256 --check
+```
+
+### Release Signing (Maintainers)
+
+The release workflow signs `checksums.txt` with the private key in the
+`AEM_RELEASE_SIGNING_KEY` repository secret (Settings > Secrets and variables >
+Actions). It refuses to run when the secret is missing or its public key is not
+in `trustedReleaseKeys` (`internal/selfupdate/trusted_keys.go`). The trusted
+list is read from the compiled Go package (`releasesign check-key`), so a key
+left only in a comment does not count. GoReleaser's signs step runs
+`releasesign sign`, which repeats that check and verifies the new signature
+with the same code and keys as `aem update` before anything is published; the
+workflow checks the signature once more before attesting the artifacts.
+
+To create a signing key:
+
+```bash
+go run ./internal/tools/releasesign generate \
+  --private-out aem-release-signing.key --public-out aem-release-signing.pub
+```
+
+The command prints the public key and its key id. Store the private key file
+(a one-line base64 seed, mode `0600`) in an offline password manager or vault,
+set it as the `AEM_RELEASE_SIGNING_KEY` secret, and then delete the local copy.
+Never commit it. Add the public key to `trustedReleaseKeys` in
+`internal/selfupdate/trusted_keys.go`, to `trusted_release_keys` in
+`scripts/install.sh` (as `keyid:SPKI-base64`), and to `$trustedReleaseKeys` in
+`scripts/install.ps1`; `TestInstallScriptsTrustTheSameKeys` fails if the lists
+differ.
+
+To rotate the key without breaking updates for installed builds:
+
+1. Generate a new key and append its public key to all three trusted lists,
+   keeping the old key.
+2. Publish one release still signed with the old key, so installed builds pick
+   up the new list.
+3. Replace the `AEM_RELEASE_SIGNING_KEY` secret with the new private key.
+4. Remove the old public key once older builds have had time to update.
+
+If the old key is compromised, delete it (do not just comment it out) from all
+three lists at once and publish a release signed with the new key. Builds that
+trust only the old key must then be reinstalled with the install scripts,
+fetched from the repository's `main` branch as shown in
+[Installation](#installation): those copies carry the new key list and refuse
+a release that is not signed by it.
 
 ## Contribution
 
@@ -1082,7 +1334,6 @@ Potential future improvements include:
 * Shell integration.
 * Environment export/import.
 * Improved caching and download management.
-* Checksums and artifact verification.
 * More sophisticated version management.
 * Reproducible development environments.
 

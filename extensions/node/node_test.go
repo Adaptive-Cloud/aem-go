@@ -60,3 +60,47 @@ func TestNodeExtensionSelectsHostSpecificArchive(t *testing.T) {
 }
 
 func stringPtr(value string) *string { return &value }
+
+func TestNodeExtensionListVersionsMatchesWholeComponents(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`[
+  {"version":"v25.0.0", "files":["linux-x64"]},
+  {"version":"v20.19.4", "files":["linux-x64"]},
+  {"version":"v20.1.0", "files":["linux-x64"]},
+  {"version":"v18.20.8", "files":["linux-x64"]},
+  {"version":"v18.2.1", "files":["linux-x64"]},
+  {"version":"v18.2.0", "files":["linux-x64"]},
+  {"version":"v18.1.0", "files":["linux-x64"]},
+  {"version":"v2.1.0", "files":[]}
+]`))
+	}))
+	defer server.Close()
+
+	extension := newNodeExtension(server.URL, platform.Info{OS: "linux", Arch: "amd64"})
+	cases := []struct {
+		filter string
+		want   []string
+	}{
+		{"18.2", []string{"18.2.1", "18.2.0"}},
+		{"v18.2", []string{"18.2.1", "18.2.0"}},
+		{"2", []string{"2.1.0"}},
+		{"20.1", []string{"20.1.0"}},
+		{"18.1", []string{"18.1.0"}},
+		{"18.20.8", []string{"18.20.8"}},
+		{"18.3", []string{}},
+	}
+	for _, tc := range cases {
+		got, err := extension.ListVersions(stringPtr(tc.filter))
+		if err != nil {
+			t.Fatalf("ListVersions(%q) error = %v", tc.filter, err)
+		}
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("ListVersions(%q) = %v, want %v", tc.filter, got, tc.want)
+		}
+	}
+
+	all, err := extension.ListVersions(stringPtr(""))
+	if err != nil || len(all) != 8 {
+		t.Fatalf("ListVersions(\"\") = %v, %v; want all 8 releases", all, err)
+	}
+}

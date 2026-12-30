@@ -10,8 +10,16 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "node": { "type": "string", "minLength": 1 },
-        "java": { "type": "string", "minLength": 1 }
+        "node": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^v?[0-9]+(\\.[0-9]+)*$"
+        },
+        "java": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^v?([0-9]+(\\.[0-9]+)*|1\\.[1-8](\\.[0-9]+)+_[0-9]+)$"
+        }
       }
     },
     "android": {

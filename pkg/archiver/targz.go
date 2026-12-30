@@ -10,7 +10,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 )
 
 type TarGzExtractor struct {
@@ -42,8 +41,9 @@ func (te *TarGzExtractor) Extract(src, dest string) error {
 	defer gzr.Close()
 
 	tr := tar.NewReader(gzr)
-	if err := os.MkdirAll(dest, 0755); err != nil {
-		return errors.NewExtractionError("failed to create destination directory", err)
+	ex, err := newExtraction(dest)
+	if err != nil {
+		return err
 	}
 
 	tracker := progress.New("Extracting "+filepath.Base(src), totalEntries)
@@ -62,53 +62,54 @@ func (te *TarGzExtractor) Extract(src, dest string) error {
 			return errors.NewExtractionError("failed reading tar entry", err)
 		}
 
-		target := filepath.Join(dest, header.Name)
-		if !strings.HasPrefix(target, filepath.Clean(dest)+string(os.PathSeparator)) {
-			return errors.NewExtractionError("illegal file path detected in tar.gz archive", nil)
+		if header.Typeflag == tar.TypeXGlobalHeader {
+			tracker.Add(1)
+			continue
+		}
+
+		target, root, err := ex.entryPath(header.Name)
+		if err != nil {
+			return err
 		}
 
 		switch header.Typeflag {
 		case tar.TypeDir:
-			if err := os.MkdirAll(target, os.FileMode(header.Mode)); err != nil {
-				return errors.NewExtractionError("failed to create directory from tar.gz archive", err)
+			if !root {
+				if err := ex.mkdir(target); err != nil {
+					return err
+				}
 			}
-		case tar.TypeReg:
-			if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
-				return errors.NewExtractionError("failed to create file directory from tar.gz archive", err)
+		case tar.TypeReg, tar.TypeCont, tar.TypeGNUSparse:
+			if root {
+				return illegalPath(header.Name)
 			}
-			if err := os.RemoveAll(target); err != nil {
-				return errors.NewExtractionError("failed to remove existing tar.gz path", err)
+			if err := ex.writeFile(target, tr, header.FileInfo().Mode()); err != nil {
+				return err
 			}
-			out, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0644)
-			if err != nil {
-				return errors.NewExtractionError("failed to create file from tar.gz archive", err)
+		case tar.TypeLink:
+			if root {
+				return illegalPath(header.Name)
 			}
-			if _, err := io.Copy(out, tr); err != nil {
-				out.Close()
-				return errors.NewExtractionError("failed to write tar.gz file", err)
-			}
-			if err := out.Close(); err != nil {
-				return errors.NewExtractionError("failed to close extracted tar.gz file", err)
-			}
-			if err := os.Chmod(target, os.FileMode(header.Mode)); err != nil {
-				return errors.NewExtractionError("failed to apply tar.gz file permissions", err)
+			if err := ex.hardlink(target, header.Linkname); err != nil {
+				return err
 			}
 		case tar.TypeSymlink:
-			if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
-				return errors.NewExtractionError("failed to create symlink directory from tar.gz archive", err)
+			if root {
+				return illegalPath(header.Name)
 			}
-			if err := os.RemoveAll(target); err != nil {
-				return errors.NewExtractionError("failed to remove existing tar.gz symlink path", err)
+			if err := ex.symlink(target, header.Linkname); err != nil {
+				return err
 			}
-			if err := os.Symlink(header.Linkname, target); err != nil {
-				return errors.NewExtractionError("failed to create symlink from tar.gz archive", err)
-			}
+		default:
+			// Device nodes, FIFOs and vendor-specific entries are never part
+			// of a runtime distribution and are not created.
+			te.logger.Info("Skipping unsupported tar entry %q (type %q)", header.Name, string(rune(header.Typeflag)))
 		}
 
 		tracker.Add(1)
 	}
 
-	return nil
+	return ex.finish()
 }
 
 func (te *TarGzExtractor) countEntries(src string) (int64, error) {
